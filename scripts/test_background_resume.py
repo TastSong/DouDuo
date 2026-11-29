@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""长视频退出 App 回来播不了 / 等一会儿从头播（老板 11-24）。"""
+"""长视频退出 App 回来播不了 / 等一会儿从头播。"""
 import re, sys, pathlib, subprocess, tempfile
 R = pathlib.Path(__file__).resolve().parent.parent / "DouDuo"
 p = (R / "ShortVideoPlayer.swift").read_text()
@@ -11,7 +11,7 @@ def check(ok, msg):
 
 rb = p[p.index("    private func rebuild() {"):p.index("\n    }\n", p.index("    private func rebuild() {"))]   # 整个函数
 check("let localResume = rebuildResumePosition" in rb and "restorePosition(localResume, using: p)" in rb, "重建时接着原位置（在线也算）")
-check("var restoreWithVLC = rebuildResumePosition" in p, "换 VLC 兜底也接着原位置")
+check("var restoreWithVLC = resumeAt.flatMap { $0 > 0.3 ? $0 : nil } ?? rebuildResumePosition" in p, "换 VLC 兜底也接着原位置（首帧降级按降级时位置）")
 check("offlineContext?.inLibrary == true ? pendingOfflineSeek" not in rb, "不再只给离线库带进度")
 check("func checkAfterForeground(_ p: AVPlayer)" in p and p.count("checkAfterForeground(p)") >= 2, "回前台检查能不能播")
 f = p[p.index("        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification)"):][:900]

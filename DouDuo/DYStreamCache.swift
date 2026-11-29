@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 import Network
 
-/// 边下边播（老板 2026-11-20 定 A 方案）。
+/// 边下边播。
 ///
 /// 播放器永远只认一个地址 `ddstream://<id>`，数据全部由这里供：
 /// 本地已有的字节直接从文件读，没有的现场从抖音 CDN 拉、一边喂给播放器一边写进同一个文件。
@@ -14,16 +14,20 @@ import Network
 /// - 划走就停，没看的部分一个字节都不下；看完的自然拼成完整文件，下次离线也能播。
 enum DYStream {
     static let scheme = "ddstream"
-    static let enabledKey = "douyin_stream_cache_v1"
-    /// 设置里的「省流量模式」：用流量时降一档清晰度、只预热 1 条
-    static let saverKey = "douyin_data_saver_v1"
 
-    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
-    static var saverOn: Bool { UserDefaults.standard.object(forKey: saverKey) as? Bool ?? true }
-    /// 省流量模式只在走蜂窝网络时生效
+    /// 边看边缓存：固定开
+    static let enabled = true
+    /// 蜂窝省流量：固定开
+    static let saverOn = true
+    /// Wi-Fi 省流量：固定开，Wi-Fi 下预缓存的条数也只下开头
+    static let wifiSaverOn = true
+    /// 降一档清晰度 + 只预热下一条 + 不预连直播：只在「用流量且蜂窝省流量开」时
     static var saving: Bool { saverOn && DYNetPath.shared.cellular }
 
     static func url(for id: String) -> URL { URL(string: "\(scheme)://v/\(id)")! }
+    /// 拖进度条的预览小图用：同一份缓存，但只读本地已有的，绝不联网、不开跳读窗口
+    /// （以前预览走播放器同一个资源：手指扫过的每个位置都开 8 秒跳读窗口去下，
+    static func peekURL(for id: String) -> URL { URL(string: "\(scheme)://v/\(id)?peek=1")! }
     static func id(of url: URL) -> String? {
         guard url.scheme == scheme else { return nil }
         let id = url.lastPathComponent
@@ -47,6 +51,36 @@ enum DYStream {
             return remote.isFileURL ? AVURLAsset(url: remote) : DYMedia.asset(remote)
         }
         return asset(for: item, remote: remote)
+    }
+}
+
+/// 流量策略：两个省流量开关 × 当前网络 → 清晰度 / 提前备几条 / 整条下几条
+/// - Wi-Fi 省流量关（默认）：按「预缓存数量」提前备好，并把这几条整条下好
+/// - Wi-Fi 省流量开：按「预缓存数量」提前备好，每条只下开头几秒，不播不继续下
+/// - 蜂窝省流量开（默认）：低一档清晰度，只备下一条的开头
+/// - 蜂窝省流量关：高清，提前备 2 条并整条下好
+enum DYNetPolicy {
+    struct Plan: Equatable {
+        let lowQuality: Bool
+        /// 提前建好播放器、取开头的条数
+        let preload: Int
+        /// 整条下载的条数（0 = 只取开头）
+        let whole: Int
+    }
+
+    nonisolated static func plan(cellular: Bool, wifiSaver: Bool, cellSaver: Bool, streaming: Bool, limit: Int) -> Plan {
+        let n = min(max(limit, 1), 10)
+        // 关了边下边播：没有「只下开头」这回事，按老办法整条下
+        guard streaming else { return Plan(lowQuality: false, preload: n, whole: n) }
+        if cellular {
+            return cellSaver ? Plan(lowQuality: true, preload: 1, whole: 0) : Plan(lowQuality: false, preload: 2, whole: 2)
+        }
+        return Plan(lowQuality: false, preload: n, whole: wifiSaver ? 0 : n)
+    }
+
+    static var current: Plan {
+        plan(cellular: DYNetPath.shared.cellular, wifiSaver: DYStream.wifiSaverOn, cellSaver: DYStream.saverOn,
+             streaming: DYStream.enabled, limit: DYVideoCache.limit)
     }
 }
 
@@ -231,12 +265,25 @@ final class DYStreamStore: @unchecked Sendable {
         lock.lock()
         let previous = currentID
         let changed = previous != id
-        if changed { currentID = id; advancedAt = Date(); if playhead[id] == nil { playhead[id] = seconds } }
+        // 上一条到切走都没再跟 ddstream 要字节 = 预热已缓冲够（或走本地整条），记一笔 src=buffered
+        let unmet = changed ? ttfbArmed : nil
+        if changed { currentID = id; advancedAt = Date(); if playhead[id] == nil { playhead[id] = seconds }; ttfbArmed = (id, Date()) }
         let leaving = changed ? entries.values.filter { $0.id == previous } : []
         lock.unlock()
+        if let unmet { DYLiveModel.log("DDTTFB \(unmet.id.suffix(6)) ms=-1 src=buffered") }
         if changed { DYStreamLoader.shared.bump(); scheduleTrim() }
         logLeave(leaving)
         if let e = entry(forVideo: id) { DYStreamLoader.shared.pump(e) }
+    }
+
+    /// DDTTFB 测量：页面接管（activate）时刻 → 播放器第一次从 ddstream 拿到字节
+    private var ttfbArmed: (id: String, at: Date)?
+    func noteFirstByte(_ id: String, src: String) {
+        lock.lock()
+        guard let a = ttfbArmed, a.id == id else { lock.unlock(); return }
+        ttfbArmed = nil
+        lock.unlock()
+        DYLiveModel.log("DDTTFB \(id.suffix(6)) ms=\(Int(Date().timeIntervalSince(a.at) * 1000)) src=\(src)")
     }
 
     private var trimScheduled = false
@@ -312,7 +359,7 @@ final class DYStreamStore: @unchecked Sendable {
     /// 边下边播的半截文件最多占多少（超了按最近使用淘汰）
     static let keepBytes: Int64 = 300 * 1024 * 1024
 
-    /// 清理边下边播目录（启动时 + 每次换条时）。以前这个函数没人调，半截文件一直堆着不删（老板 11-21：视频缓存 8.67GB）。
+    /// 清理边下边播目录（启动时 + 每次换条时）。以前这个函数没人调，半截文件一直堆着不删。
     /// 规则：已整条收进正式缓存的、孤儿文件直接删；其余按最近使用留 keep 条且不超过 keepBytes。
     /// 正在播 / 正在下 / 2 分钟内刚用过的不动。
     func trim() {
@@ -409,7 +456,49 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         c.urlCache = nil
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: c)
-    }()
+    }
+    private var _session = DYStreamLoader.makeSession()
+    private var session: URLSession { lock.lock(); defer { lock.unlock() }; return _session }
+    /// 正在收数据的连接（回前台时要整批作废）
+    private var live: [ObjectIdentifier: DYChunkStream] = [:]
+    private var backgroundAt: Date?
+    private var lifecycle: [NSObjectProtocol] = []
+
+    override init() {
+        super.init()
+        #if canImport(UIKit)
+        let nc = NotificationCenter.default
+        lifecycle = [
+            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.lock.lock(); self?.backgroundAt = Date(); self?.lock.unlock()
+            },
+            nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.reviveAfterForeground()
+            },
+        ]
+        #endif
+    }
+
+    private func track(_ c: DYChunkStream) { lock.lock(); live[ObjectIdentifier(c)] = c; lock.unlock() }
+    private func untrack(_ id: ObjectIdentifier) { lock.lock(); live[id] = nil; lock.unlock() }
+
+    /// App 挂起时系统把边下边播的连接冻住，回来后连接已死但任务还挂着：它占着「正在下这段」的标记，
+    /// 播放器要的数据就一直等它，直到 20 秒超时。
+    /// 回前台：换新会话，旧连接按「连接断了」作废 → 下载循环立刻用新连接重拉同一段。
+    private func reviveAfterForeground() {
+        lock.lock()
+        let away = backgroundAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundAt = nil
+        guard away >= DYStreamPlan.reviveAfterBackground else { lock.unlock(); return }
+        let old = _session
+        _session = DYStreamLoader.makeSession()
+        let streams = Array(live.values)
+        live.removeAll()
+        lock.unlock()
+        streams.forEach { $0.abortForRevive() }
+        old.finishTasksAndInvalidate()
+        DYLiveModel.log("DDSTREAM revive away=\(Int(away))s aborted=\(streams.count)")
+    }
 
     private let lock = NSLock()
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
@@ -504,6 +593,33 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         return false
     }
 
+    /// 只把开头（预热范围：Wi-Fi 约 6 秒）下好。整条预下之前先跑这个，保证后面一两条划到就能起播。
+    /// 看直播时直播流也在抢网速，直播后面那条划到时常常只缓冲了 0.8–1 秒。
+    func fillHead(_ item: DYAweme, remote: URL) async {
+        let key = DYStreamStore.shared.register(item, remote: remote)
+        guard let e = DYStreamStore.shared.entry(key) else { return }
+        do { try await ensureInfo(e) } catch { return }
+        while !Task.isCancelled {
+            // horizon 自己要拿 e.lock（NSLock 不可重入），先在锁外算
+            guard let horizon = DYStreamStore.shared.horizon(e) else { return }
+            e.lock.lock()
+            guard let total = e.total else { e.lock.unlock(); return }
+            let limit = min(total, horizon)
+            let need = DYStreamPlan.contiguous(from: 0, in: e.ranges)
+            if need >= limit { e.lock.unlock(); return }
+            var end = min(limit, need + DYStreamPlan.chunkBytes)
+            if let next = DYStreamPlan.nextCachedStart(after: need, in: e.ranges) { end = min(end, next) }
+            let fetch = need..<end
+            let busy = e.inflight.contains { $0.overlaps(fetch) }
+            if !busy { e.inflight.append(fetch) }
+            e.lock.unlock()
+            // 播放器（预热的那个）正在要这段：等它下完再看
+            if busy { try? await Task.sleep(for: .milliseconds(150)); continue }
+            defer { e.lock.lock(); e.inflight.removeAll { $0 == fetch }; e.lock.unlock() }
+            do { try await download(e, fetch, sink: nil) } catch { return }
+        }
+    }
+
     func resourceLoader(_ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource req: AVAssetResourceLoadingRequest) -> Bool {
         guard let url = req.request.url, let streamKey = DYStream.id(of: url), let e = DYStreamStore.shared.entry(streamKey) else { return false }
         let key = ObjectIdentifier(req)
@@ -568,7 +684,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                         guard let d = try h.read(upToCount: Int(min(end - cursor, 2 * 1024 * 1024))), !d.isEmpty else { break }
                         dr.respond(with: d); cursor += Int64(d.count)
                     }
-                    if cursor >= end { req.finishLoading(); return }
+                    if cursor >= end { DYStreamStore.shared.noteFirstByte(e.id, src: "file"); req.finishLoading(); return }
                 }
             }
             while cursor < end {
@@ -582,12 +698,12 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                     e.lock.lock(); let d = e.read(cursor, n); e.lock.unlock()
                     guard let d, !d.isEmpty else { throw URLError(.cannotOpenFile) }
                     dr.respond(with: d)
+                    DYStreamStore.shared.noteFirstByte(e.id, src: "local")
                     cursor += Int64(d.count)
                     continue
                 }
                 // 2) 别的请求正在下这段：等它写进来（每 60ms 看一次），不重复下
                 // 先在锁外算好：horizon() 自己要拿 e.lock，NSLock 不可重入，锁里再调会死锁
-                // （2026-11-20 真机：上一版在锁里调 horizon → 加载线程卡死，画面冻住）
                 let horizon = DYStreamStore.shared.horizon(e) ?? total
                 let starving = DYStreamStore.shared.isStarving(e.id)
                 e.lock.lock()
@@ -647,13 +763,21 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 }
                 defer { e.lock.lock(); e.inflight.removeAll { $0 == fetch }; e.lock.unlock() }
                 var fed = cursor
-                try await download(e, fetch) { data in
-                    // 只喂播放器要的那部分（下载块的尾巴可能超出这次请求）
-                    let room = end - fed
-                    guard room > 0 else { return }
-                    let piece = Int64(data.count) <= room ? data : data.prefix(Int(room))
-                    dr.respond(with: piece)
-                    fed += Int64(piece.count)
+                do {
+                    try await download(e, fetch) { data in
+                        // 只喂播放器要的那部分（下载块的尾巴可能超出这次请求）
+                        let room = end - fed
+                        guard room > 0 else { return }
+                        let piece = Int64(data.count) <= room ? data : data.prefix(Int(room))
+                        dr.respond(with: piece)
+                        if fed == cursor { DYStreamStore.shared.noteFirstByte(e.id, src: "net") }
+                        fed += Int64(piece.count)
+                    }
+                } catch where DYChunkStream.isRevive(error) && revives < 3 {
+                    // 回前台作废了冻住的连接：从已经喂到的位置接着来，新连接马上重拉
+                    revives += 1
+                    cursor = fed
+                    continue
                 }
                 // 200 整条回来时没直接喂（fed 没动），下一轮从本地读
                 cursor = fed
@@ -704,7 +828,15 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 // 按块收（URLSession 每次给几十 KB），不再逐字节 `for try await b in bytes`：
                 // 逐字节一条 10MB 视频就是一千万次异步迭代，真机分析里是后台 CPU 第一大户（发烫原因之一）
                 let chunks = DYChunkStream(session: session, request: r)
-                defer { chunks.cancel() }
+                // 握手占比：每段网络请求是否复用连接、DNS/建连/TLS 各花多少（只记当前条）
+                chunks.onMetrics = { m in
+                    guard DYStreamStore.shared.isCurrent(e.id), let t = m.transactionMetrics.last else { return }
+                    func ms(_ a: Date?, _ b: Date?) -> Int { guard let a, let b else { return -1 }; return Int(b.timeIntervalSince(a) * 1000) }
+                    DYLiveModel.log("DDSTREAMCONN \(e.id.suffix(6)) at=\(range.lowerBound / 1024)KB reused=\(t.isReusedConnection) dns=\(ms(t.domainLookupStartDate, t.domainLookupEndDate)) connect=\(ms(t.connectStartDate, t.connectEndDate)) tls=\(ms(t.secureConnectionStartDate, t.secureConnectionEndDate)) ttfb=\(ms(t.requestStartDate, t.responseStartDate)) proto=\(t.networkProtocolName ?? "-") host=\(t.request.url?.host ?? "-")")
+                }
+                let cid = ObjectIdentifier(chunks)
+                track(chunks)
+                defer { chunks.cancel(); untrack(cid) }
                 let netT0 = Date()
                 let resp = try await chunks.response()
                 let ttfb = Int(Date().timeIntervalSince(netT0) * 1000)
@@ -842,6 +974,21 @@ final class DYChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     func cancel() { task?.cancel() }
+
+    private var revived = false
+    var onMetrics: ((URLSessionTaskMetrics) -> Void)?
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        onMetrics?(metrics)
+    }
+    static func isRevive(_ error: Error) -> Bool {
+        let n = error as NSError
+        return n.domain == NSURLErrorDomain && n.code == URLError.networkConnectionLost.rawValue && n.userInfo["dd.revive"] as? Bool == true
+    }
+    /// 回前台作废：按「连接断了」结束（不是取消——取消会让播放器的数据请求永远挂着没人答）
+    func abortForRevive() {
+        lock.lock(); revived = true; lock.unlock()
+        task?.cancel()
+    }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {

@@ -19,6 +19,25 @@ struct DYFeedSession: Codable {
               session.items.contains(where: { $0.id == session.currentID }) else { return nil }
         return session
     }
+    private static let saveQueue = DispatchQueue(label: "douduo.feed.session", qos: .utility)
+    private static let pendingLock = NSLock()
+    nonisolated(unsafe) private static var pending: DYFeedSession?
+
+    func saveInBackground() {
+        Self.pendingLock.lock()
+        let scheduled = Self.pending != nil
+        Self.pending = self
+        Self.pendingLock.unlock()
+        guard !scheduled else { return }
+        Self.saveQueue.async {
+            Self.pendingLock.lock()
+            let s = Self.pending
+            Self.pending = nil
+            Self.pendingLock.unlock()
+            s?.save()
+        }
+    }
+
     func save() {
         guard items.contains(where: { $0.id == currentID }),
               let data = try? JSONEncoder().encode(self) else { return }
@@ -29,8 +48,7 @@ struct DYFeedSession: Codable {
 
 actor DYVideoCache {
     static let shared = DYVideoCache()
-    static let countKey = "douyin_cache_count_v2"
-    static let defaultCount = 5
+    static let defaultCount = 10
     /// 超过这个时长不缓存（整条太大），直接在线播。30 分钟以内整条下，长视频切换也能秒开
     static let maxDuration: Double = 1800
     /// 播放中的长视频避免同时整条下载，给起播和缓冲留出带宽。
@@ -63,9 +81,8 @@ actor DYVideoCache {
         return (files ?? []).filter { $0.pathExtension == "head" }
     }
 
-    nonisolated static var limit: Int {
-        (UserDefaults.standard.object(forKey: countKey) as? Int) ?? defaultCount
-    }
+    /// 预缓存条数固定 10 条
+    nonisolated static let limit = defaultCount
 
     /// 已经整条下完的本地文件
     nonisolated static func localURL(_ id: String) -> URL? {
@@ -98,7 +115,7 @@ actor DYVideoCache {
     private var longCompletion: Task<Void, Never>?
     private var failed: Set<String> = []
     /// 本次运行已划到过的：markWatched 时这条可能还没入库（边下边播看着看着才拼齐 / 整条下载晚于划到），
-    /// 入库时按这里置已看，否则重启后会被当成「没看过」塞回推荐（工单 B2：重复内容）
+    /// 入库时按这里置已看，否则重启后会被当成「没看过」塞回推荐
     private var watchedIDs: Set<String> = []
     private var prepared = false
     private var clearing = false
@@ -174,16 +191,7 @@ actor DYVideoCache {
         }
     }
 
-    /// 边下边播开着时，Wi-Fi 整条预下只留短视频（≤90 秒）：长视频靠边下边播取开头几秒，划到再往后下。
-    /// 以前 Wi-Fi 下会把后面 30 分钟以内的长视频整条下完——实测一条 12 分钟的只看了 2 秒就下了 105MB（老板 11-21）。
-    nonisolated static func streamingPlan(_ plan: [String], items: [DYAweme], streaming: Bool) -> [String] {
-        guard streaming else { return plan }
-        return plan.filter { id in
-            guard let a = items.first(where: { $0.id == id }) else { return false }
-            return a.duration > 0 && a.duration <= blockingDuration
-        }
-    }
-
+    /// Wi-Fi 省流量关时按预缓存数量整条下（含长视频，受 30 分钟 / 400MB 上限）。省流量开时一条都不整条下。
     /// 整条缓存的顺序（纯函数，脚本测试直接跑）：
     /// 先下一条、当前、再后面一条里的短视频（≤90 秒），再补长视频（当前 → 下一条 → 后面），超 10 分钟的不排。
     nonisolated static func plan(current: DYAweme, ahead: [DYAweme]) -> [String] {

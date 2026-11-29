@@ -117,18 +117,10 @@ enum DYVideoFit {
     }
 }
 
-/// Duo 视频页的紧凑互动栏。视觉宽度是旧 50pt 栏的 3/5，且不绘制任何底板。
-enum DYDuoInteractionRail {
-    static let visualWidth: CGFloat = 30
-    static let iconSize: CGFloat = 20
-    static let itemHeight: CGFloat = 32
-    static let itemSpacing: CGFloat = 3
-    static let trailingInset: CGFloat = 14
-    static func usesCompactStyle(isDuo: Bool, isStandalone: Bool, usesRail: Bool) -> Bool {
-        isDuo && !isStandalone && !usesRail
-    }
-
-    static func bottomPadding(safeBottom: CGFloat, isInnerLandscape: Bool) -> CGFloat {
-        isInnerLandscape ? max(64, safeBottom + 24) : max(72, safeBottom + 34)
+    /// 推荐流按横屏还是竖屏选片：半折叠时横竖反过来。
+    /// 竖拿半折（视频在上半块，是横的）→ 横屏；横拿半折（视频在左半块，是竖的）→ 竖屏；没半折看窗口宽高。
+    static func feedPlaysLandscape(window: CGSize, halfFolded: Bool) -> Bool {
+        let landscapeWindow = window.width > window.height
+        return halfFolded ? !landscapeWindow : landscapeWindow
     }
 }

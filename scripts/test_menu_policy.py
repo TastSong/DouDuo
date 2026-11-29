@@ -114,7 +114,6 @@ class MenuPolicyTests(unittest.TestCase):
         tabs = block(FEED, "enum DYTab:")
         for title in ("关注", "推荐", "直播"):
             self.assertIn('"' + title + '"', tabs)
-        # 老板 2026-11-19：顶栏「信息」要有字，点它进信息页
         self.assertIn('Text("信息")', top)
         self.assertIn("showMessages = true", top)
         self.assertNotIn("myUser?.name", top)
@@ -130,7 +129,6 @@ class MenuPolicyTests(unittest.TestCase):
         self.assertIn('"下载"', quick)
         self.assertNotIn("ShareLink", menu)
         self.assertNotIn("danmaku", quick.lower())
-        # 2026-11-14 老板定：不感兴趣放在转发和下载中间，跟它们同色（不是红色 destructive）
         self.assertLess(quick.index("DYForwardMenu"), quick.index('"不感兴趣"'))
         self.assertLess(quick.index('"不感兴趣"'), quick.index('"下载"'))
         self.assertNotIn("role: .destructive", quick)
@@ -146,11 +144,11 @@ class MenuPolicyTests(unittest.TestCase):
     def test_danmaku_settings_only_in_settings_screen(self):
         self.assertNotIn("struct DYDanmakuOptions", EXTRAS)
         screen = (ROOT / "DouDuo/DYSettingsScreen.swift").read_text()
-        for token in ('Toggle("显示弹幕"', 'Picker("弹幕密度"', 'Toggle("10 秒内重复弹幕去重"'):
+        for token in ('Toggle("显示弹幕"', 'Picker("弹幕密度"'):
             self.assertIn(token, screen)
 
     def test_settings_paths_and_duration_preferences(self):
-        # 2026-11-14 老板定：「更多」最后一节只有「设置」，点进完整设置页；刷新推荐 / 弹幕 / 界面都在设置页。
+        # 刷新推荐 / 弹幕 / 界面都在设置页。
         upstream = block(UPSTREAM_ROOT, "private func moreExtrasMenu")
         classic = block(FEED, "    private var moreExtrasMenu: some View")
         for menu in (upstream, classic):
@@ -166,28 +164,25 @@ class MenuPolicyTests(unittest.TestCase):
         self.assertLess(classic.index("$bgPlay"), classic.index("DYSettingsButton()"))
         self.assertNotIn("struct DYChromeModePicker", FEED)
         screen = (ROOT / "DouDuo/DYSettingsScreen.swift").read_text()
-        # 老板 11-19 重排：界面 → 播放与弹幕 → 推荐与内容 → 评论与私信 → 缓存与离线 → 账号 → 关于
-        order = ['Text("界面")', 'Text("播放与弹幕")', 'Text("推荐与内容")', 'Text("评论与私信")',
-                 'Text("缓存与离线")', 'Text("账号")', 'Text("关于")']
-        for section in ['Label("刷新推荐"'] + order:
+        order = ['Text("界面")', 'Text("播放")', 'Text("推荐")', 'Text("存储")', 'Text("关于")']
+        self.assertNotIn("刷新推荐", screen)
+        for section in order:
             self.assertIn(section, screen)
         idx = [screen.index(t) for t in order]
         self.assertEqual(idx, sorted(idx), "设置分组顺序")
-        # 2026-11-14 老板定：表层菜单已有的（静音 / 铺满 / 听书 / 自动连播）设置页不重复；短视频占比删除
+        # 短视频占比删除
         for gone in ('"douyin_autoplay_v1"', '"douyin_muted_v1"', '"douyin_autofit_v1"', '"douyin_bg_play_v1"',
                      "short_ratio", "短视频占比", "ratioChoices", 'Toggle("静音"', 'Toggle("自动连播"', 'Toggle("铺满宽度',
                      'Toggle("听书模式', "$autoNext", "$muted", "$autoFit", "$backgroundPlay"):
             self.assertNotIn(gone, screen)
-        self.assertNotIn('"douyin_wide_landscape_v1"', screen)
-        self.assertNotIn('Toggle("横屏时只放横屏内容"', screen)
         for token in ("DYVideoAmbient.key",
                       "DYHashtagFilterScreen(currentTags: [], embedded: true)",
-                      '"douyin_danmaku_v1"', "DYDanmakuPolicy.densityKey", "DYDanmakuPolicy.deduplicateKey",
-                      "DYVideoCache.countKey", "DYStorageScreen(", "DYOfflineDownloadScreen(candidateSource:", "DDUpdateChecker.repoURL",
+                      '"douyin_danmaku_v1"', "DYDanmakuPolicy.densityKey",
+                      "DYStorageScreen(", "DYOfflineDownloadScreen(candidateSource:", "DDUpdateChecker.repoURL",
                       "DDAppVersion.display", "DDChromeMode.key"):
             self.assertIn(token, screen)
         self.assertEqual(FEED.count(".environment(\\.dyOpenSettings, { showSettings = true })"), 2)
-        self.assertEqual(FEED.count("onRefresh: { Task { await refreshRecommendations() } }"), 2)
+        self.assertEqual(FEED.count("DYSettingsScreen(onCacheCleared: { focusCurrent() },"), 2)
         # 经典长按面板只留当前视频相关：铺满 / 静音 / 听书 / 自动连播 / 不感兴趣 / 倍速 / 发弹幕
         panel = (ROOT / "DouDuo/DYVideoOptionsPanel.swift").read_text()
         for token in ('"douyin.options.fit"', '"douyin.options.muted"', '"douyin.options.bgplay"', '"douyin.options.autonext"',
@@ -198,16 +193,11 @@ class MenuPolicyTests(unittest.TestCase):
             self.assertNotIn(gone, panel)
         load = block(FEED, "func loadMore(_ bridge:")
         self.assertIn("added += fill(want - added)", load)
-        # 2026-11-22：推荐按服务端原序进入播放列表，不再按横竖屏挑片、重排或淘汰。
-        self.assertIn("items.append(contentsOf: pool.prefix(n))", FEED)
-        self.assertNotIn("landscapeOnlyActive", FEED)
-        self.assertNotIn("portraitTarget", FEED)
-        self.assertNotIn("seedPool", FEED)
-        self.assertIn("installLaunchCache(", FEED)
-        self.assertIn("discardLaunchCacheForRemote()", FEED)
+        # 凑不齐才放宽，横屏限定不放宽
+        self.assertIn("if added == 0, !landscapeOnlyActive { added += fill(want, relaxed: true) }", load)
+        self.assertIn("static let portraitTarget = 0.7", FEED)
 
     def test_feed_uses_recommend_endpoint_only(self):
-        # 2026-11-14 老板定：只保留网页首页「推荐」(tab/feed)，精选(module/feed)删掉，也不给切换
         fetch = block(FEED, "func fetchFeed()")
         self.assertIn("Self.tabFeedJS", fetch)
         self.assertNotIn("feedJS,", fetch.replace("tabFeedJS", ""))
@@ -323,34 +313,20 @@ precondition(Set(remix.items.map(\.id)) == Set(["current", "wide-1", "tall-2", "
 precondition(remix.items.dropFirst().first.map { !DYFeedModel.isPortrait($0) } == true)
 remix.setPreferredLandscape(false)
 remix.remix(after: 0)
-precondition(remix.items.first?.id == "current")
-precondition(remix.items.dropFirst().first.map { DYFeedModel.isPortrait($0) } == true)
-precondition(Set(remix.items.map(\.id)) == Set(["current", "wide-1", "tall-2", "wide-3"]))
-print("PASS Duo orientation preference keeps all items while preferring the current screen direction")
-
-// 启动秒开缓存与推荐流隔离：只装一条占位，远端可用后整体移除，其他缓存不进推荐池。
-let launch = DYFeedModel()
-launch.setPreferredLandscape(false)
-let cachedWide = DYAweme(id: "cache-wide", isTallFrame: false)
-let cachedTall = DYAweme(id: "cache-tall", isTallFrame: true)
-precondition(launch.installLaunchCache([cachedWide, cachedTall])?.id == "cache-tall")
-precondition(launch.items.map(\.id) == ["cache-tall"])
-precondition(launch.pool.isEmpty)
-precondition(launch.launchCacheID == "cache-tall")
-precondition(launch.installLaunchCache([cachedWide]) == nil, "only one launch placeholder is allowed")
-launch.pool = [DYAweme(id: "remote-1", isTallFrame: true), DYAweme(id: "remote-2", isTallFrame: false)]
-precondition(launch.discardLaunchCacheForRemote())
-precondition(launch.items.isEmpty)
-precondition(launch.launchCacheID == nil)
-precondition(launch.pool.map(\.id) == ["remote-1", "remote-2"])
-precondition(launch.fill(2) == 2)
-precondition(launch.items.map(\.id) == ["remote-1", "remote-2"])
-
-let offlineSwitch = DYFeedModel()
-precondition(offlineSwitch.installLaunchCache([cachedWide])?.id == "cache-wide")
-offlineSwitch.clearLaunchCachePlaceholder()
-precondition(offlineSwitch.launchCacheID == nil)
-print("PASS launch cache stays as a single placeholder outside the recommendation pool")
+precondition(remix.items.map(\.id) == ["current", "upcoming-tall", "upcoming-wide"], "\(remix.items.map(\.id))")
+precondition(DYFeedModel.isPortrait(DYAweme(id: "gallery", images: ["fixture"])))
+// 5) 「竖屏时固定 70% 竖屏」「横屏只放横屏」默认都关：竖着看按推荐原顺序，不再穿插
+preferences.removePersistentDomain(forName: suiteName)
+let plain = DYFeedModel()
+precondition(!plain.portraitMix && !plain.landscapeWhenWide, "11-24 起两个筛选默认关")
+plain.pool = (0..<10).map { DYAweme(id: "p\($0)", isTallFrame: $0 % 5 == 0) }
+precondition(plain.targetRatio == nil)
+precondition(plain.fill(6) == 6 && plain.items.map(\.id) == (0..<6).map { "p\($0)" }, "off should keep original order")
+plain.screenWide = true
+precondition(plain.targetRatio == nil, "both off: wide also keeps original order")
+plain.landscapeWhenWide = true
+precondition(plain.targetRatio == 0, "landscape-only still wins when wide")
+print("PASS 70% portrait interleave; toggle off keeps original order; per-orientation order kept; relaxed fallback; landscape-only filter; toggle back; remix; gallery classification")
 '''
         scratch = Path(tempfile.gettempdir())
         scratch.mkdir(parents=True, exist_ok=True)

@@ -171,74 +171,14 @@ struct PinchCase: Sendable {
 
 }
 
-@Suite("Duo 紧凑互动栏")
-struct DYDuoInteractionRailTests {
-    @Test func compactStyleOnlyAppliesToDuoHomeDefaultLayout() {
-        #expect(DYDuoInteractionRail.usesCompactStyle(
-            isDuo: true, isStandalone: false, usesRail: false))
-        #expect(!DYDuoInteractionRail.usesCompactStyle(
-            isDuo: false, isStandalone: false, usesRail: false))
-        #expect(!DYDuoInteractionRail.usesCompactStyle(
-            isDuo: true, isStandalone: true, usesRail: false))
-        #expect(!DYDuoInteractionRail.usesCompactStyle(
-            isDuo: true, isStandalone: false, usesRail: true))
-    }
-
-    @Test func compactStyleUsesThreeFifthsWidthAndNoContainer() {
-        #expect(DYDuoInteractionRail.visualWidth == 30)
-        #expect(DYDuoInteractionRail.visualWidth == CGFloat(50 * 3) / 5)
-        #expect(DYDuoInteractionRail.iconSize == 20)
-        #expect(DYDuoInteractionRail.itemSpacing == 3)
-        #expect(DYVideoFit.defaultForceFill)
-        #expect(DYVideoFit.forceFillKey == "douyin_duo_force_fill_v1")
-    }
-
-    @Test func railStaysAboveBottomGestureArea() {
-        #expect(DYDuoInteractionRail.bottomPadding(safeBottom: 0, isInnerLandscape: false) == 72)
-        #expect(DYDuoInteractionRail.bottomPadding(safeBottom: 34, isInnerLandscape: false) == 72)
-        #expect(DYDuoInteractionRail.bottomPadding(safeBottom: 44, isInnerLandscape: false) == 78)
-        #expect(DYDuoInteractionRail.bottomPadding(safeBottom: 34, isInnerLandscape: true) == 64)
-        #expect(DYDuoInteractionRail.bottomPadding(safeBottom: 50, isInnerLandscape: true) == 74)
-    }
-}
-
-@Suite("Duo 推荐流方向偏好")
-struct DYFeedOrientationPreferenceTests {
-    @Test func matchesOuterAndInnerScreenStates() {
-        let outer = CGSize(width: 466, height: 678)
-        let innerPortrait = CGSize(width: 669, height: 951)
-        let innerLandscape = CGSize(width: 951, height: 669)
-
-        #expect(DYVideoFit.feedPrefersLandscape(window: outer, halfFolded: false,
-                                                isDuoHardware: true, isOuterScreen: true) == false)
-        #expect(DYVideoFit.feedPrefersLandscape(window: innerPortrait, halfFolded: false,
-                                                isDuoHardware: true, isOuterScreen: false) == false)
-        #expect(DYVideoFit.feedPrefersLandscape(window: innerLandscape, halfFolded: false,
-                                                isDuoHardware: true, isOuterScreen: false) == true)
-        // 外屏即使被旋转，仍按需求保持竖屏偏好。
-        #expect(DYVideoFit.feedPrefersLandscape(window: CGSize(width: 678, height: 466), halfFolded: false,
-                                                isDuoHardware: true, isOuterScreen: true) == false)
-        // 普通设备不改变服务端顺序。
-        #expect(DYVideoFit.feedPrefersLandscape(window: innerLandscape, halfFolded: false,
-                                                isDuoHardware: false, isOuterScreen: false) == nil)
-    }
-
-    @Test func halfFoldUsesPlayablePaneOrientation() {
-        let foldedPortrait = CGSize(width: 669, height: 951)
-        let foldedLandscape = CGSize(width: 951, height: 669)
-        #expect(DYVideoFit.feedPrefersLandscape(window: foldedPortrait, halfFolded: true,
-                                                isDuoHardware: true, isOuterScreen: false) == true)
-        #expect(DYVideoFit.feedPrefersLandscape(window: foldedLandscape, halfFolded: true,
-                                                isDuoHardware: true, isOuterScreen: false) == false)
-    }
-
-    @Test func unfoldingWhilePlayingMovesToInnerLandscapeMode() {
-        let outer = CGSize(width: 466, height: 678)
-        let innerLandscape = CGSize(width: 951, height: 669)
-        #expect(DYVideoFit.feedPrefersLandscape(window: outer, halfFolded: false,
-                                                isDuoHardware: true, isOuterScreen: true) == false)
-        #expect(DYVideoFit.feedPrefersLandscape(window: innerLandscape, halfFolded: false,
-                                                isDuoHardware: true, isOuterScreen: false) == true)
-        #expect(DYDuoInteractionRail.bottomPadding(safeBottom: 34, isInnerLandscape: true) == 64)
+@Suite("推荐流横竖选片")
+struct DYFeedOrientationTests {
+    /// 横屏半折叠 = 竖屏规则
+    @Test func halfFoldFlipsFeedOrientation() {
+        #expect(!DYVideoFit.feedPlaysLandscape(window: CGSize(width: 466, height: 678), halfFolded: false))  // 外屏竖拿
+        #expect(DYVideoFit.feedPlaysLandscape(window: CGSize(width: 951, height: 669), halfFolded: false))   // 内屏横拿展开
+        #expect(!DYVideoFit.feedPlaysLandscape(window: CGSize(width: 669, height: 951), halfFolded: false))  // 内屏竖拿展开
+        #expect(DYVideoFit.feedPlaysLandscape(window: CGSize(width: 669, height: 951), halfFolded: true))    // 竖拿半折 → 横屏
+        #expect(!DYVideoFit.feedPlaysLandscape(window: CGSize(width: 951, height: 669), halfFolded: true))   // 横拿半折 → 竖屏
     }
 }

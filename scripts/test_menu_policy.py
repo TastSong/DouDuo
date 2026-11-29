@@ -206,9 +206,10 @@ class MenuPolicyTests(unittest.TestCase):
         self.assertNotIn("DYFeedSource", FEED)
 
     def test_execute_extracted_swift_model(self):
-        # Compile production properties and server-order fill policy, excluding all network code.
+        # Compile production properties + policy/fill/pick/remix/trim, excluding all network code.
         model = FEED[FEED.index("final class DYFeedModel:"):FEED.index("    func loadMore(_ bridge:")]
         model += "}\n"
+        clamp = block(FEED, "private extension Double")
         adapters = r'''
 import Foundation
 protocol ObservableObject {}
@@ -226,6 +227,7 @@ let preferences = UserDefaults(suiteName: suiteName)!
         nonmutating set { preferences.set(newValue, forKey: key) }
     }
 }
+enum DYLiveModel { static func log(_ text: String) {} }
 // Explicit in-memory policy fixtures, not captured or synthesized platform responses.
 struct DYAweme {
     let id: String
@@ -236,82 +238,58 @@ struct DYAweme {
     var duration: Double = 60
     var live: Int? = nil  // 推荐直播条目（只用来判空，见 withoutDisabledLive）
     var isAd: Bool? = nil  // 推荐广告标记（withoutDisabledLive 按「推荐里显示广告」过滤）
-    var userDigged: Int? = nil
-    var isCollect: Int? = nil
 }
 '''
         checks = r'''
 defer { preferences.removePersistentDomain(forName: suiteName) }
-// 混合横屏、竖屏和图文的输入必须按服务端原序进入播放列表。
-let feed = DYFeedModel()
-let ids = (0..<24).map { "r\($0)" }
-feed.pool = ids.enumerated().map { offset, id in
-    DYAweme(id: id, images: offset % 7 == 0 ? ["fixture"] : [], isTallFrame: offset % 3 == 0)
+// 1) 竖屏 / 横屏限定关闭：约 70% 竖屏均匀穿插，首条竖屏，同方向内保持推荐原顺序
+for (wide, only) in [(false, false), (false, true), (true, false)] {
+    preferences.removePersistentDomain(forName: suiteName)
+    preferences.set(only, forKey: "douyin_wide_landscape_v1")
+    let feed = DYFeedModel()
+    feed.portraitMix = true   // 11-24 起默认关，这里显式打开测穿插
+    feed.screenWide = wide
+    // 接口式素材：竖屏只占 1/5
+    feed.pool = (0..<100).map { DYAweme(id: "r\($0)", isTallFrame: $0 % 5 == 0) }
+    let tallOrder = feed.pool.filter(DYFeedModel.isPortrait).map(\.id)
+    let wideOrder = feed.pool.filter { !DYFeedModel.isPortrait($0) }.map(\.id)
+    precondition(!feed.landscapeOnlyActive && feed.targetRatio == 0.7)
+    let n = feed.fill(20)
+    precondition(n == 20, "filled \(n) wide=\(wide) only=\(only)")
+    precondition(DYFeedModel.isPortrait(feed.items[0]), "first should be portrait")
+    let tall = feed.items.filter(DYFeedModel.isPortrait)
+    precondition(tall.count == 14, "portrait \(tall.count)/20")
+    precondition(tall.map(\.id) == Array(tallOrder.prefix(14)), "portrait order changed")
+    precondition(feed.items.filter { !DYFeedModel.isPortrait($0) }.map(\.id) == Array(wideOrder.prefix(6)), "landscape order changed")
+    // 竖屏用完：严格比例停住等下一页，relaxed 才按原顺序补
+    let more = feed.fill(20)
+    precondition(more < 20 && !feed.pool.contains(where: DYFeedModel.isPortrait), "strict fill should stop when portraits run out: \(more)")
+    let before = feed.items.count
+    precondition(feed.fill(5, relaxed: true) == 5 && feed.items.count == before + 5)
 }
-precondition(feed.fill(7) == 7)
-precondition(feed.items.map(\.id) == Array(ids.prefix(7)), "first fill reordered: \(feed.items.map(\.id))")
-precondition(feed.pool.map(\.id) == Array(ids.dropFirst(7)), "pool order changed after first fill")
-precondition(feed.fill(100) == 17)
-precondition(feed.items.map(\.id) == ids, "server order changed: \(feed.items.map(\.id))")
-precondition(feed.pool.isEmpty)
-precondition(feed.fill(1) == 0)
-
-// 取片数量只受剩余候选数量限制，与横竖比例无关。
-let mixed = DYFeedModel()
-mixed.pool = [
-    DYAweme(id: "portrait-0", isTallFrame: true),
-    DYAweme(id: "landscape-1", isTallFrame: false),
-    DYAweme(id: "portrait-2", isTallFrame: true),
-    DYAweme(id: "gallery-3", images: ["fixture"]),
-    DYAweme(id: "landscape-4", isTallFrame: false),
-]
-precondition(mixed.fill(5) == 5)
-precondition(mixed.items.map(\.id) == ["portrait-0", "landscape-1", "portrait-2", "gallery-3", "landscape-4"])
-print("PASS non-Duo server order preserved across mixed portrait, landscape and gallery content")
-
-// Duo 偏向横屏：每 10 个位置优先 9 个横屏，但所有候选都必须保留，同方向内顺序不变。
-let landscapeFirst = DYFeedModel()
-landscapeFirst.setPreferredLandscape(true)
-landscapeFirst.pool = (0..<20).map { DYAweme(id: "ls\($0)", isTallFrame: $0 % 2 == 0) }
-precondition(landscapeFirst.fill(20) == 20)
-precondition(landscapeFirst.items.count == 20)
-precondition(Set(landscapeFirst.items.map(\.id)).count == 20, "orientation preference must not filter")
-precondition(landscapeFirst.items.prefix(6).allSatisfy { !DYFeedModel.isPortrait($0) })
-precondition(landscapeFirst.items.filter { !DYFeedModel.isPortrait($0) }.map(\.id) == (0..<20).filter { $0 % 2 == 1 }.map { "ls\($0)" })
-precondition(landscapeFirst.items.filter(DYFeedModel.isPortrait).map(\.id) == (0..<20).filter { $0 % 2 == 0 }.map { "ls\($0)" })
-
-// Duo 偏向竖屏：方向反转，但仍保留服务端全部内容。
-let portraitFirst = DYFeedModel()
-portraitFirst.setPreferredLandscape(false)
-portraitFirst.pool = (0..<20).map { DYAweme(id: "pt\($0)", isTallFrame: $0 % 2 == 0) }
-precondition(portraitFirst.fill(8) == 8)
-precondition(portraitFirst.items.prefix(8).allSatisfy(DYFeedModel.isPortrait))
-precondition(Set(portraitFirst.items.map(\.id)).count == 8)
-
-// 匹配内容不足时不截断、不饿死：先用横屏，再用竖屏补齐。
-let scarce = DYFeedModel()
-scarce.setPreferredLandscape(true)
-scarce.pool = [
-    DYAweme(id: "p0", isTallFrame: true), DYAweme(id: "p1", isTallFrame: true),
-    DYAweme(id: "l2", isTallFrame: false), DYAweme(id: "p3", isTallFrame: true),
-    DYAweme(id: "p4", isTallFrame: true), DYAweme(id: "p5", isTallFrame: true),
-]
-precondition(scarce.fill(6) == 6)
-precondition(Set(scarce.items.map(\.id)) == Set(["p0", "p1", "l2", "p3", "p4", "p5"]))
-precondition(scarce.items.first?.id == "l2")
-
-// 转姿态时当前条不动，只重排后面；切换偏好后所有后续条目仍保留。
+// 2) 横着看 + 只放横屏：只取横屏，保持横屏之间的原顺序，竖屏留在候选池
+preferences.removePersistentDomain(forName: suiteName)
+let wide = DYFeedModel()
+wide.screenWide = true
+wide.landscapeWhenWide = true
+wide.pool = (0..<20).map { DYAweme(id: "w\($0)", isTallFrame: $0 % 2 == 0) }
+precondition(wide.landscapeOnlyActive)
+precondition(wide.fill(20) == 10)
+precondition(wide.items.map(\.id) == (0..<20).filter { $0 % 2 == 1 }.map { "w\($0)" })
+precondition(wide.pool.allSatisfy(DYFeedModel.isPortrait) && wide.pool.count == 10)
+// 3) 关掉横屏限定后，池里留着的竖屏按原顺序接着放
+wide.landscapeWhenWide = false
+precondition(!wide.landscapeOnlyActive && wide.fill(3, relaxed: true) == 3 && wide.items.suffix(3).map(\.id) == ["w0", "w2", "w4"])
+// 4) remix：当前条不动，后面的按当前规则重排
 let remix = DYFeedModel()
-remix.items = [
-    DYAweme(id: "current", isTallFrame: true), DYAweme(id: "wide-1", isTallFrame: false),
-    DYAweme(id: "tall-2", isTallFrame: true), DYAweme(id: "wide-3", isTallFrame: false),
-]
-remix.setPreferredLandscape(true)
+remix.portraitMix = true   // 原用例假设 70% 竖屏开着：关掉限定后按竖屏优先重排
+remix.items = [DYAweme(id: "current", isTallFrame: true), DYAweme(id: "upcoming-tall", isTallFrame: true), DYAweme(id: "upcoming-wide")]
+remix.screenWide = true
+remix.landscapeWhenWide = true
 remix.remix(after: 0)
-precondition(remix.items.first?.id == "current")
-precondition(Set(remix.items.map(\.id)) == Set(["current", "wide-1", "tall-2", "wide-3"]))
-precondition(remix.items.dropFirst().first.map { !DYFeedModel.isPortrait($0) } == true)
-remix.setPreferredLandscape(false)
+precondition(remix.items.map(\.id) == ["current", "upcoming-wide"])
+precondition(remix.pool.map(\.id) == ["upcoming-tall"])
+remix.landscapeWhenWide = false
 remix.remix(after: 0)
 precondition(remix.items.map(\.id) == ["current", "upcoming-tall", "upcoming-wide"], "\(remix.items.map(\.id))")
 precondition(DYFeedModel.isPortrait(DYAweme(id: "gallery", images: ["fixture"])))
@@ -335,7 +313,7 @@ print("PASS 70% portrait interleave; toggle off keeps original order; per-orient
             hashtags = (ROOT / "DouDuo/DYHashtag.swift").read_text()
             filters = (ROOT / "DouDuo/DYHashtagFilter.swift").read_text()
             fit = (ROOT / "DouDuo/DYVideoFit.swift").read_text()
-            source.write_text(fit + adapters + hashtags + filters + model + checks)
+            source.write_text(fit + adapters + hashtags + filters + model + clamp + checks)
             result = subprocess.run(["swift", str(source)], text=True, capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         print(result.stdout.strip())

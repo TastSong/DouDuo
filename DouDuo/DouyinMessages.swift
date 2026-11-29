@@ -679,7 +679,8 @@ struct DYMessagesScreen: View {
                     .onAppear { if startsOnMine, mineContent != nil { showingMine = true } }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("douyin.messages.root")
-                    .modifier(DYSystemTabBar(hidden: !sidebarVisible && navigation.hasDetail && !keepsSharedChatDock))
+                    .modifier(DYSystemTabBar(hidden: !sidebarVisible && navigation.hasDetail && !keepsSharedChatDock,
+                                             owner: onClose == nil ? .messages : nil))
                     .ignoresSafeArea(.container, edges: keepsSharedChatDock ? [.top] : [.top, .bottom])
                     .navigationTitle("")
                     .navigationBarTitleDisplayMode(.inline)
@@ -813,6 +814,16 @@ struct DYMessagesScreen: View {
                 nativeChat.appendLocal(text)
                 nativeChat.bumpPolling()
                 Task { try? await Task.sleep(for: .milliseconds(600)); await nativeChat.refreshLatest() }
+            }
+            composer.onImageSent = { [weak nativeChat] in
+                guard DYNativeChat.enabled, let nativeChat else { return }
+                nativeChat.bumpPolling()
+                Task {
+                    try? await Task.sleep(for: .seconds(1))
+                    await nativeChat.refreshLatest()
+                    try? await Task.sleep(for: .seconds(2))
+                    await nativeChat.refreshLatest()
+                }
             }
         }
         .onChange(of: cache.accountScope) { _, scope in composer.setAccountScope(scope) }
@@ -1688,7 +1699,10 @@ struct DYMessagesScreen: View {
                     Group {
                         if route == .stranger {
                             DYStrangerListScreen(isActive: active, embedded: true, topInset: messageTopInset,
-                                onOpen: { row in navigation.openChat(row.id, from: .stranger) },
+                                onOpen: { row in
+                                    navigation.openChat(row.id, from: .stranger)
+                                    if DYNativeChat.enabled, row.id.hasPrefix("conversation:") { Task { await nativeChat.open(row.id) } }
+                                },
                                 onOpeningChanged: { openingChat = $0 ? "stranger" : nil })
                         } else {
                             DYNoticeListScreen(bridge: bridge, route: route, onWeb: onWeb,
@@ -1715,6 +1729,12 @@ struct DYMessagesScreen: View {
         }
     }
 
+    private var showsNativeChat: Bool {
+        guard DYNativeChat.enabled else { return false }
+        guard let row = selectedChat else { return true }
+        return row.id.hasPrefix("conversation:")
+    }
+
     private var chatPane: some View {
         ZStack(alignment: .topLeading) {
             Color.ddMessageChatBackground
@@ -1723,12 +1743,12 @@ struct DYMessagesScreen: View {
                 // 网页是 UIView，跟着键盘动画逐帧改高度会逐帧重排（输入/收起发卡）。这里直接改，不参与动画。
                 .animation(nil, value: chatKeyboardOverlap)
                 // 原生聊天：网页只在后台承载输入框（发送用），不显示、不接触摸
-                .opacity(DYNativeChat.enabled ? 0.001 : (chatDOMReady ? 1 : 0))
-                .allowsHitTesting(!DYNativeChat.enabled)
-                .accessibilityHidden(DYNativeChat.enabled)
+                .opacity(showsNativeChat ? 0.001 : (chatDOMReady ? 1 : 0))
+                .allowsHitTesting(!showsNativeChat)
+                .accessibilityHidden(showsNativeChat)
                 .accessibilityIdentifier("douyin.messages.chat.detail")
                 .accessibilityValue(lastOpenUsedSnapshot ? "snapshot" : "fresh")
-            if DYNativeChat.enabled, navigation.isChat, let row = selectedChat {
+            if showsNativeChat, navigation.isChat, let row = selectedChat {
                 Color.ddMessageChatBackground
                 DYNativeChatView(model: nativeChat, row: row,
                     topInset: messageTopInset + 72,
@@ -1742,6 +1762,7 @@ struct DYMessagesScreen: View {
                     },
                     onProfile: row.kind == 1 && !(row.sec ?? "").isEmpty
                         ? { chatAuthor = .init(name: row.name, avatar: row.avatar, secUid: row.sec) } : nil)
+                    .task { await DYEmojiStore.shared.load(bridge: bridge) }
             }
             if !DYNativeChat.enabled, !chatDOMReady, navigation.isChat {
                 // 打开会话期间：有上次的聊天画面就直接铺上（像微信，点进去立刻有内容），
@@ -1792,7 +1813,7 @@ struct DYMessagesScreen: View {
                     .accessibilityIdentifier("douyin.messages.composer.connecting")
             }
             if composer.isConnected(to: navigation.chatID) {
-                DYChatComposer(model: composer, active: navigation.isChat && openingChat == nil)
+                DYChatComposer(model: composer, active: navigation.isChat && openingChat == nil, bridge: bridge)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerBarHeight = $0 }
                     .padding(.horizontal, 16).padding(.bottom, composer.bottomInset + chatKeyboardOverlap)
             }
@@ -3827,11 +3848,11 @@ struct DYForwardOfficialScreen: View {
                 }
                 self.nativeConversationIDs = ids
                 let cache = DYPeopleCache.shared
-                cache.mergeContacts(rows, scope: scope, complete: true)
-                self.contacts = rows
+                cache.mergeContacts(rows, scope: scope, complete: false)
+                self.contacts = cache.contacts
                 self.loading = false; self.loginRequired = false
-                if !self.sending { self.message = rows.isEmpty ? "还没有可转发的私信朋友" : "选择朋友转发当前作品" }
-                DYLiveModel.log("DDFORWARD native-list n=\(rows.count) convs=\(all.count) ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
+                if !self.sending { self.message = self.contacts.isEmpty ? "还没有可转发的私信朋友" : "选择朋友转发当前作品" }
+                DYLiveModel.log("DDFORWARD native-list n=\(rows.count) groups=\(rows.filter { $0.kind == 2 }.count) convs=\(all.count) ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
             } catch {
                 guard let self, !Task.isCancelled, self.accountScope == scope else { return }
                 self.loading = false
@@ -3891,8 +3912,10 @@ struct DYForwardOfficialScreen: View {
         message = "正在发送，请稍候…可关闭面板"
         do {
             let raw = try await web.callAsyncJavaScript(
-                "return JSON.stringify(await window.__ddNativeForward.send(expected, recipient, note));",
-                arguments: ["expected": expectedID, "recipient": contact.id, "note": note], contentWorld: .page) as? String
+                "return JSON.stringify(await window.__ddNativeForward.send(expected, recipient, note, groupName, groupAvatar));",
+                arguments: ["expected": expectedID, "recipient": contact.id, "note": note,
+                            "groupName": contact.kind == 2 ? contact.name : NSNull(), "groupAvatar": contact.avatar ?? NSNull()],
+                contentWorld: .page) as? String
             guard accountScope == account, expectedID == target else { return nil }
             let data = raw?.data(using: .utf8)
             let response = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] }
@@ -4062,7 +4085,7 @@ struct DYForwardOfficialScreen: View {
                                 let deleted = Set(removed)
                                 cache.mergeContacts(cache.contacts.filter { !deleted.contains($0.id) } + snapshot.items, scope: account, complete: true)
                             } else {
-                                cache.mergeContacts(snapshot.items, scope: account, complete: snapshot.isDelta != true)
+                                cache.mergeContacts(snapshot.items, scope: account, complete: snapshot.isDelta != true && !self.nativeOnly)
                             }
                             if self.contacts != cache.contacts { self.contacts = cache.contacts }
                             self.loginRequired = false; self.loading = false; self.readyForSend = true
@@ -4071,7 +4094,7 @@ struct DYForwardOfficialScreen: View {
                                 _ = try? await web.callAsyncJavaScript("return window.__ddNativeForward.ack(revision);", arguments: ["revision": revision], contentWorld: .page)
                             }
                             self.captchaAsked = false
-                            DYLiveModel.log("DDFORWARD native-contacts=\(self.contacts.count) changed=\(snapshot.items.count) removed=\(snapshot.removed?.count ?? 0)")
+                            DYLiveModel.log("DDFORWARD native-contacts=\(self.contacts.count) groups=\(self.contacts.filter { $0.kind == 2 }.count) changed=\(snapshot.items.count) webGroups=\(snapshot.items.filter { $0.kind == 2 }.count) removed=\(snapshot.removed?.count ?? 0)")
                             return
                         }
                     } else {
@@ -4210,10 +4233,21 @@ struct DYForwardOfficialScreen: View {
           peopleBaseline = peoplePending.rows; peopleHasBaseline = true; peoplePending = null;
           return true;
         },
-        async send(expected, recipient, note = '') {
-          const snapshot = inspect(expected);
+        async send(expected, recipient, note = '', groupName = null, groupAvatar = null) {
+          let snapshot = inspect(expected), user = null;
+          for (let attempt = 0; attempt < 40; attempt++) {
+            if (snapshot.state === 'ready') user = snapshot.list.find(row => key(row) === recipient) || null;
+            if (user || !['ready', 'not-ready', 'empty'].includes(snapshot.state)) break;
+            await new Promise(resolve => setTimeout(resolve, 200));
+            snapshot = inspect(expected);
+          }
           if (snapshot.state !== 'ready') return {state: snapshot.state};
-          const user = snapshot.list.find(user => key(user) === recipient);
+          if (!user && recipient.startsWith('2|') && typeof groupName === 'string') {
+            const template = snapshot.list.find(row => kind(row) === 2);
+            user = {...(template || {}), uid: recipient.slice(2), type: template?.type ?? 2, nickname: groupName,
+                    remark_name: '', avatar_thumb: groupAvatar ? {url_list: [groupAvatar]} : template?.avatar_thumb};
+            snapshot.list.push(user);
+          }
           if (!user) return {state: 'missing-recipient'};
           if (typeof note !== 'string') return {state: 'note-unavailable'};
           const hasNote = !!note.trim(), official = hasNote ? window.__ddOfficialIM?.() : null;

@@ -311,11 +311,15 @@ struct DYExpandableTitle: View {
                 .onTapGesture { if canExpand { withAnimation(.snappy) { expanded.toggle() } } }
             ZStack {
                 if canExpand {
-                    Button(expanded ? "收起" : "展开") { expanded.toggle() }
+                    Button(expanded ? "收起" : "展开") { withAnimation(.snappy) { expanded.toggle() } }
                         .font(.caption)
                         .foregroundStyle(secondary)
                         .fixedSize()
                         .buttonStyle(.plain)
+                        // 点按区域上下左右各放大，按钮本身视觉大小不变
+                        .padding(.vertical, 10).padding(.horizontal, 8)
+                        .contentShape(Rectangle())
+                        .padding(.vertical, -10).padding(.horizontal, -8)
                         .accessibilityIdentifier("douyin.description.toggle")
                 }
             }

@@ -344,3 +344,4 @@ final class DYPhotoPage: UIViewController, UIScrollViewDelegate, UIGestureRecogn
         }
     }
 }
+

@@ -146,6 +146,8 @@ final class DDPlayback {
         }
         let keepSession = Self.bgPlay || retainers.contains { $0() }
         if !keepSession {
+            if Thread.isMainThread { MainActor.assumeIsolated { DDAudioKeepAlive.release() } }
+            else { DispatchQueue.main.sync { MainActor.assumeIsolated { DDAudioKeepAlive.release() } } }
             DDAudioSessionGuard.allowDeactivate {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
@@ -175,7 +177,7 @@ final class DDPlayback {
         let s = starters.filter { id, _ in let l = coverLevels[id] ?? 0; return l > 0 && coverDepth <= l }.map(\.value)
         lock.unlock()
         guard !s.isEmpty else { return }
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
         try? AVAudioSession.sharedInstance().setActive(true)
         s.forEach { $0() }
     }
@@ -185,7 +187,7 @@ final class DDPlayback {
         ddWrite("DDBG resumeAll count=\(s.count)")
         #endif
         if !s.isEmpty {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
         }
         s.forEach { $0() }
@@ -385,6 +387,8 @@ struct DYHoldBoostArea: ViewModifier {
 
 struct PlayerPage: View {
     @Environment(\.dyRestrictsPlaybackToPane) private var restrictsPlaybackToPane
+    /// 半折叠下半屏是触控板：弹幕改到触控板上飘，画面上不画（DYTouchpad.swift）
+    @Environment(\.dyTouchpadEngaged) private var touchpadEngaged
 
     private var playbackSafeAreaEdges: Edge.Set {
         restrictsPlaybackToPane ? [] : .all
@@ -677,7 +681,7 @@ struct PlayerPage: View {
                     .animation(commentReduceMotion ? nil : .snappy, value: showsVideoAboveComments)
                 }
             }
-            if !cleanScreen && isActive && (!danmaku.isEmpty || dmStress) {
+            if !cleanScreen && isActive && !touchpadEngaged && (!danmaku.isEmpty || dmStress) {
                 DYDanmakuLayer(items: danmaku, clock: dmClock, topInset: topInset)
             }
             // 手势层铺满整页（含视频上下黑边）：横滑快进 / 单击 / 双击 / 长按，竖滑漏给分页
@@ -835,9 +839,14 @@ struct PlayerPage: View {
             resumeAfterBackground()
         }
         .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification).receive(on: DispatchQueue.main)) { note in
-            guard offlineContext != nil, playbackIsActive, isPlaying,
+            guard playbackIsActive, isPlaying,
                   let p = player, let failedItem = note.object as? AVPlayerItem,
                   failedItem === p.currentItem else { return }
+            let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError).map { "\($0.domain)/\($0.code)" } ?? "-"
+            DYLiveModel.log("DDPLAYFAIL \(id.suffix(6)) at=\(String(format: "%.1f", p.currentTime().seconds)) err=\(err) app=\(UIApplication.shared.applicationState.rawValue)")
+            // 在后台失败的先不动，回前台时 checkAfterForeground 会按原位置重建
+            guard UIApplication.shared.applicationState == .active else { return }
+            if offlineContext == nil { current = p.currentTime().seconds }
             retryPlayback()
         }
         .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.playbackStalledNotification).receive(on: DispatchQueue.main)) { note in
@@ -907,6 +916,7 @@ struct PlayerPage: View {
         }
         .onChange(of: isActive) { _, active in
             playbackIsActive = active
+            if active { syncTouchpad() } else { releaseTouchpad() }
             if !active { DDNowPlaying.release(playbackID, whilePlaying: false); handoffPosition = nil }
             if active { DYStreamStore.shared.activate(id, at: initialResumePosition ?? 0) }
             if !active {
@@ -936,7 +946,7 @@ struct PlayerPage: View {
                 return
             }
             if active, shouldFastStart(p) {
-                try? AVAudioSession.sharedInstance().setCategory(.playback)
+                try? AVAudioSession.sharedInstance().setCategory(.playback, options: DYLaunchMute.sessionOptions)
                 try? AVAudioSession.sharedInstance().setActive(true)
                 startFast(hd: p)
                 return
@@ -957,6 +967,7 @@ struct PlayerPage: View {
                 noteAudioGrant()
                 let shown = firstFrame
                 telemetry.begin(p, id: id, duration: knownDuration)
+                kickIfOverCautious(p)
                 DYLiveModel.log("DDFRAME \(id) shown=\(shown) t=\(String(format: "%.2f", p.currentTime().seconds)) audio=\(seamAudio.mode)")
                 #if DEBUG
                 logSwipeStart(p)
@@ -1039,58 +1050,33 @@ struct PlayerPage: View {
         }
     }
 
-    // MARK: 手势（UIKit 宿主：起手定方向，竖向优先让给分页）
+    // MARK: 手势（视频区和半折叠触控板共用）
 
-    private var gestures: some View {
-        PlayerGestureView(
-            onSingleTap: { togglePlay() },
-            onDoubleTap: { _, _ in onDoubleTap?() },
-            onLongPress: { pressing in handleLongPress(pressing) },
-            // 下滑：锁住本条视频的 2 倍速（不写设置、不影响下一条）
-            onLongPressLock: { lockedBoost = true },
-            // 上滑：立刻取消倍速，回到设置里的速度
-            onLongPressUnlock: {
-                lockedBoost = false; rateBoost = false
-                if let v = vlc { v.setRate(Float(liveRate)) }
-                else if isPlaying { seamAudio.setRate(Float(liveRate)) } else { seamAudio.pause() }
-            },
-            onContextMenu: onContextMenu,
-            onSeekBegan: {
-                guard duration > 0 else { return }
-                if let v = vlc { current = v.current }
-                else if let aSec = seamAudio.currentMediaTime { current = aSec }
-                else if let p = player { current = p.currentTime().seconds } else { return }
-                holdAnchor = current
-                seekPreview = current
-                seeking = true
-            },
-            onSeekChanged: { dx, w in
-                guard duration > 0, seeking else { return }
-                seekPreview = max(0, min(duration, holdAnchor + dx / max(w, 1) * duration * 0.9))
-                seekDelta = seekPreview - current
-                requestPreview(seekPreview)
-            },
-            onSeekEnded: {
-                if seeking { finishSeek() }
-            },
-            verticalFirst: true,
-            onHorizontalSwipe: navigationSwipes && onHorizontalDrag == nil ? { left in
-                if left { onSwipeLeft?() } else { onSwipeRight?() }
-            } : nil,
-            onHorizontalDrag: onHorizontalDrag,
-            onHorizontalDragEnd: onHorizontalDragEnd,
-            onPinchChanged: { scale in
-                videoScale = min(1.2, max(0.8, scale))
-            },
-            onPinchEnded: { scale in
-                // 用识别器的最终 scale 提交全局铺满偏好，松手后缩放回到 1。
-                DYVideoFit.applyPinchEnd(magnitude: scale, endedNormally: true, notify: onFillWidthChange)
-                withAnimation(.snappy(duration: 0.22)) { videoScale = DYVideoFit.releasedScale }
-            },
-            onPinchCancelled: {
-                withAnimation(.snappy(duration: 0.22)) { videoScale = DYVideoFit.releasedScale }
-            }
-        )
+    private func unlockBoost() {
+        lockedBoost = false; rateBoost = false
+        if let v = vlc { v.setRate(Float(liveRate)) }
+        else if isPlaying { seamAudio.setRate(Float(liveRate)) } else { seamAudio.pause() }
+    }
+
+    private func beginSeekGesture() {
+        guard duration > 0 else { return }
+        if let v = vlc { current = v.current }
+        else if let aSec = seamAudio.currentMediaTime { current = aSec }
+        else if let p = player { current = p.currentTime().seconds } else { return }
+        holdAnchor = current
+        seekPreview = current
+        seeking = true
+    }
+
+    private func changeSeekGesture(_ dx: CGFloat, _ w: CGFloat) {
+        guard duration > 0, seeking else { return }
+        seekPreview = max(0, min(duration, holdAnchor + dx / max(w, 1) * duration * 0.9))
+        seekDelta = seekPreview - current
+        requestPreview(seekPreview)
+    }
+
+    private func endSeekGesture() {
+        if seeking { finishSeek() }
     }
 
     /// 松手：取消还没出来的预览小图（不再占加载线程），跳过去，量「松手 → 真正在播」用了多久
@@ -1118,6 +1104,66 @@ struct PlayerPage: View {
             }
         }
         check(0)
+    }
+
+    /// 当前条把操作交给半折叠触控板，触控板显示时把弹幕推过去
+    private func syncTouchpad() {
+        guard isActive else { return }
+        let link = DYTouchpadLink.shared
+        if link.player?.owner != playbackID {
+            link.attach(.init(owner: playbackID,
+                              seekBegan: { beginSeekGesture() },
+                              seekChanged: { changeSeekGesture($0, $1) },
+                              seekEnded: { endSeekGesture() },
+                              boost: { handleLongPress($0) },
+                              lockBoost: { lockedBoost = true },
+                              unlockBoost: { unlockBoost() }))
+        }
+        if touchpadEngaged, !cleanScreen {
+            DYTouchpadDanmaku.shared.publish(owner: playbackID, items: danmaku, clock: dmClock)
+        } else {
+            DYTouchpadDanmaku.shared.clear(playbackID)
+        }
+    }
+
+    private func releaseTouchpad() {
+        DYTouchpadLink.shared.detach(playbackID)
+        DYTouchpadDanmaku.shared.clear(playbackID)
+    }
+
+    // MARK: 手势（UIKit 宿主：起手定方向，竖向优先让给分页）
+
+    private var gestures: some View {
+        PlayerGestureView(
+            onSingleTap: { togglePlay() },
+            onDoubleTap: { _, _ in onDoubleTap?() },
+            onLongPress: { pressing in handleLongPress(pressing) },
+            // 下滑：锁住本条视频的 2 倍速（不写设置、不影响下一条）
+            onLongPressLock: { lockedBoost = true },
+            // 上滑：立刻取消倍速，回到设置里的速度
+            onLongPressUnlock: { unlockBoost() },
+            onContextMenu: onContextMenu,
+            onSeekBegan: { beginSeekGesture() },
+            onSeekChanged: { dx, w in changeSeekGesture(dx, w) },
+            onSeekEnded: { endSeekGesture() },
+            verticalFirst: true,
+            onHorizontalSwipe: navigationSwipes && onHorizontalDrag == nil ? { left in
+                if left { onSwipeLeft?() } else { onSwipeRight?() }
+            } : nil,
+            onHorizontalDrag: onHorizontalDrag,
+            onHorizontalDragEnd: onHorizontalDragEnd,
+            onPinchChanged: { scale in
+                videoScale = min(1.2, max(0.8, scale))
+            },
+            onPinchEnded: { scale in
+                // 用识别器的最终 scale 提交全局铺满偏好，松手后缩放回到 1。
+                DYVideoFit.applyPinchEnd(magnitude: scale, endedNormally: true, notify: onFillWidthChange)
+                withAnimation(.snappy(duration: 0.22)) { videoScale = DYVideoFit.releasedScale }
+            },
+            onPinchCancelled: {
+                withAnimation(.snappy(duration: 0.22)) { videoScale = DYVideoFit.releasedScale }
+            }
+        )
     }
 
     @ViewBuilder private func playbackBadge(offlinePosition: Int?) -> some View {
@@ -1197,7 +1243,7 @@ struct PlayerPage: View {
                         seekDelta = seekPreview - current
                         requestPreview(seekPreview)
                     }
-                    .onEnded { _ in if seeking { seekTo(seekPreview); seeking = false; previewImage = nil } })
+                    .onEnded { _ in if seeking { finishSeek() } })
         }
     }
 
@@ -1341,7 +1387,7 @@ struct PlayerPage: View {
         p.automaticallyWaitsToMinimizeStalling = true
         player = p
         if knownDuration > 0 { duration = knownDuration }
-        let gen = AVAssetImageGenerator(asset: asset)
+        let gen = AVAssetImageGenerator(asset: DYStream.peekAsset(for: asset))
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 320, height: 180)
         gen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
@@ -1360,7 +1406,7 @@ struct PlayerPage: View {
         }
         let shouldPlay = canControlPlayback && !userPaused
         if shouldPlay, shouldFastStart(p) {
-            try? AVAudioSession.sharedInstance().setCategory(.playback)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
             startFast(hd: p)
             return
@@ -1368,7 +1414,7 @@ struct PlayerPage: View {
         isPlaying = shouldPlay
         bindSeamlessAudio(to: p, initialPos: initialResumePosition, active: isActive, playing: shouldPlay)
         if shouldPlay {
-            try? AVAudioSession.sharedInstance().setCategory(.playback)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
             p.rate = playRate
         }
@@ -1648,8 +1694,7 @@ struct PlayerPage: View {
         // 别把正常加载中的长视频误判成卡死（上一版 2 秒就切，切到了已 403 的直连 CDN，反而黑屏 14–28 秒）
         let start = p.currentTime().seconds
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
-            let active = offlineContext == nil ? isActive : playbackIsActive
-            guard active, isPlaying, player === p, !seeking, vlc == nil else { return }
+            guard playbackIsActive, isPlaying, player === p, !seeking, vlc == nil else { return }
             let failedNow = p.currentItem?.status == .failed
             let position = p.currentTime().seconds
             let waiting = offlineContext != nil && p.timeControlStatus == .waitingToPlayAtSpecifiedRate &&
@@ -1809,6 +1854,15 @@ struct PlayerPage: View {
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true
         player = p
+        if let a = item.asset as? AVURLAsset {
+            imgGen?.cancelAllCGImageGeneration()
+            let gen = AVAssetImageGenerator(asset: DYStream.peekAsset(for: a))
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 320, height: 180)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
+            imgGen = gen
+        }
         attachObservers(p)
         ffWatch.attach(item)
         let localResume = rebuildResumePosition
@@ -1941,6 +1995,7 @@ struct PlayerPage: View {
     }
 
     private func pauseInlineForBackground() {
+        if playbackIsActive, vlc == nil, player != nil { DYLiveModel.log("DDBGAUDIO \(id.suffix(6)) pause \(seamAudio.audioDiag())") }
         #if DEBUG
         ddWrite("DDBG pauseForBackground id=\(id) vlc=\(vlc != nil) av=\(player != nil) rate=\(player?.rate ?? -9) t=\(String(format: "%.1f", player?.currentTime().seconds ?? -1)) active=\(isActive)")
         #endif
@@ -1987,7 +2042,7 @@ struct PlayerPage: View {
         }
         guard DYResumePolicy.shouldResumeAfterBackground(userPaused: userPaused) else { return }
         if let v = vlc {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
             v.mediaPlayer.audio?.isMuted = outMuted
             v.resume(); isPlaying = true
@@ -2010,6 +2065,7 @@ struct PlayerPage: View {
             }
             hdPlayer?.play()      // 秒开中：高清继续静音陪跑缓冲
             if offlineContext != nil, p.currentItem?.status == .failed || !firstFrame { watchdog(p) }
+            else { checkAfterForeground(p) }
         }
     }
 

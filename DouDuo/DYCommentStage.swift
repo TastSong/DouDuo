@@ -58,9 +58,15 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                                           paneFraction: showsAuthorPane ? 0.5 : nil,
                                           keepsSideBySide: showsAuthorPane && (authorPane?.workOpen ?? false))
         let w = geo.size.width, h = geo.size.height
+        // 只在竖屏半折叠（上视频下评论）且下半屏是评论时；书本式左右分、作者页、直播都不变
+        let padLayout = layout.resident && layout.showsPane && !layout.sideBySide && !showsAuthorPane && !authorOpen
+        // 刷到直播间（aweme == nil 且有 onLiveTap）：没有评论，直接是触控板，不能让下半屏黑着卡住
+        let liveHere = aweme == nil && onLiveTap != nil
+        let padActive = padLayout && ((padShown && aweme != nil) || liveHere)
 
         return ZStack(alignment: .topLeading) {
             feed()
+                .environment(\.dyTouchpadEngaged, padActive)
                 .frame(width: layout.videoSize.width, height: layout.videoSize.height, alignment: .topLeading)
                 .environment(\.dyRestrictsPlaybackToPane, layout.showsPane && layout.sideBySide)
                 // 侧栏评论时视频区要裁边：播放器的环境光底（DYAmbientBackdrop）会铺满整屏宽，盖住右侧评论栏
@@ -88,6 +94,19 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                 .padding(.top, !DYDuoMetrics.isDuoHardware && layout.sideBySide ? DYDuoMetrics.windowSafeTop : 0)
                 .frame(width: layout.paneSize.width, height: layout.paneSize.height)
                 .clipped()
+                // 触控板压在评论上面、倒影下面：桌面倒影照样投在黑底上（不重复挂第二层投光）
+                .overlay {
+                    if padActive {
+                        DYTouchpadPane(onTap: {
+                            if liveHere { DYLiveModel.log("DDTOUCHPAD tap → 进直播间"); onLiveTap?(); return }
+                            withAnimation(.easeInOut(duration: 0.25)) { padShown = false }
+                            lastTouch = Date()
+                            armPad()
+                        }, onPage: onPage, hint: liveHere ? "轻点进入直播间" : nil)
+                        .transition(.opacity)
+                    }
+                }
+                .animation(.easeInOut(duration: 0.35), value: padActive)
                 .dyDeskLight(layout.resident && !layout.sideBySide && !authorOpen, videoHeight: layout.videoSize.height)
                 .overlay(alignment: .leading) {
                     if layout.sideBySide { Color(uiColor: .separator).frame(width: 0.5) }
@@ -97,6 +116,18 @@ struct DYCommentStage<Feed: View, Author: View>: View {
             }
         }
         .frame(width: w, height: h, alignment: .topLeading)
+        .overlayPreferenceValue(DYTouchpadActionsKey.self, alignment: .topLeading) { actions in
+            if padActive, aweme != nil, let actions {
+                actions.view
+                    .fixedSize()
+                    .padding(.trailing, 12 + layout.trailingInset)
+                    .frame(width: layout.paneSize.width, height: layout.paneSize.height, alignment: .trailing)
+                    .padding(.leading, layout.paneOrigin.x)
+                    .padding(.top, layout.paneOrigin.y)
+                    .transition(.opacity)
+                    .accessibilityIdentifier("douyin.touchpad.rail")
+            }
+        }
         .onChange(of: layout.resident, initial: true) { _, resident in
             onLayout(resident, layout.resident && layout.sideBySide)
         }
@@ -139,16 +170,42 @@ struct DYCommentStage<Feed: View, Author: View>: View {
     }
 }
 
+extension DYCommentStage {
+    /// 重新计时：评论区 4 秒没人碰、没在打字 / 写回复 → 淡成触控板。每 0.5 秒看一次，不靠「按下 / 抬起」配对
+    fileprivate func armPad() {
+        padTimer?.cancel()
+        let armed = Date()
+        padTimer = Task { @MainActor in
+            var lastReason = ""
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                if Task.isCancelled { return }
+                let idle = Date().timeIntervalSince(max(armed, lastTouch))
+                let reason = keyboardUp ? "键盘弹着" : DYTouchpadHold.shared.composing ? "正在回复" : idle < Self.padDelay ? "" : "ok"
+                if reason == "ok" {
+                    withAnimation(.easeInOut(duration: 0.35)) { padShown = true }
+                    DYLiveModel.log("DDTOUCHPAD on（评论 \(Int(Self.padDelay)) 秒没动）")
+                    return
+                }
+                if !reason.isEmpty, reason != lastReason { DYLiveModel.log("DDTOUCHPAD 先不切：\(reason)") }
+                lastReason = reason
+            }
+        }
+    }
+}
+
 extension DYCommentStage where Author == EmptyView {
     init(geo: GeometryProxy, bridge: DouyinBridge, aweme: DYAweme?, showComments: Binding<Bool>,
          showSearch: Bool, isLive: Bool, stacksLandscapeComments: Bool,
          hidesCommentStatus: Bool, horizontalCommentStatus: Bool,
+         onPage: ((Int) -> Void)? = nil,
+         onLiveTap: (() -> Void)? = nil,
          @ViewBuilder feed: @escaping () -> Feed,
          onLayout: @escaping (_ resident: Bool, _ bookFold: Bool) -> Void = { _, _ in }) {
         self.init(geo: geo, bridge: bridge, aweme: aweme, showComments: showComments, showSearch: showSearch,
                   isLive: isLive, stacksLandscapeComments: stacksLandscapeComments,
                   hidesCommentStatus: hidesCommentStatus, horizontalCommentStatus: horizontalCommentStatus,
-                  feed: feed, author: { EmptyView() }, onLayout: onLayout)
+                  onPage: onPage, onLiveTap: onLiveTap, feed: feed, author: { EmptyView() }, onLayout: onLayout)
     }
 }
 

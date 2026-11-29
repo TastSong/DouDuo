@@ -51,7 +51,7 @@ final class DouDuoAppDelegate: NSObject, UIApplicationDelegate {
         if ProcessInfo.processInfo.environment["DOUDUO_AUDIOGUARD_TEST"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 let s = AVAudioSession.sharedInstance()
-                try? s.setCategory(.playback); try? s.setActive(true)
+                try? s.setCategory(.playback, options: DYLaunchMute.sessionOptions); try? s.setActive(true)
                 let before = DDAudioSessionGuard.blocked
                 try? s.setActive(false, options: .notifyOthersOnDeactivation)   // 模拟 VLC：前台关会话 → 应被拦
                 let blockedVLC = DDAudioSessionGuard.blocked - before
@@ -213,6 +213,7 @@ struct DouDuoApp: App {
             .overlay(alignment: .topLeading) { DDAppearanceStateProbe() }
             #endif
             .modifier(DYHingeStateRoot())
+            .modifier(DYCollectPromptHost(owner: .feed))
             .task(id: scenePhase) {
                 if scenePhase == .active { await DYOfflineDownloads.shared.refreshRetention() }
             }

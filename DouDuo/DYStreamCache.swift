@@ -1,6 +1,9 @@
 import AVFoundation
 import Foundation
 import Network
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 边下边播。
 ///
@@ -33,6 +36,15 @@ enum DYStream {
         let id = url.lastPathComponent
         return id.isEmpty ? nil : id
     }
+    static func isPeek(_ url: URL) -> Bool { url.query?.contains("peek=1") == true }
+
+    /// 预览小图的资源：跟播放器共用同一份边下边播缓存；不是 ddstream 的（本地整条 / 在线）原样复用
+    static func peekAsset(for playing: AVURLAsset) -> AVURLAsset {
+        guard let key = id(of: playing.url) else { return playing }
+        let a = AVURLAsset(url: peekURL(for: key))
+        a.resourceLoader.setDelegate(DYStreamLoader.shared, queue: DYStreamLoader.queue)
+        return a
+    }
 
     /// 给播放器的资源：本地整条有 → 本地文件；开着边下边播 → ddstream 资源；否则原样在线
     static func asset(for item: DYAweme, remote: URL) -> AVURLAsset {
@@ -43,6 +55,13 @@ enum DYStream {
         let asset = AVURLAsset(url: url(for: key))
         asset.resourceLoader.setDelegate(DYStreamLoader.shared, queue: DYStreamLoader.queue)
         return asset
+    }
+
+    /// 重建播放器时接着用这条已有的边下边播缓存（没登记过 / 关了边下边播返回 nil）
+    static func reuseAsset(id: String) -> AVURLAsset? {
+        guard enabled, let item = DYStreamStore.shared.item(id), let remote = item.play.flatMap(URL.init(string:)) else { return nil }
+        let a = asset(for: item, remote: remote)
+        return a.url.isFileURL || a.url.scheme == scheme ? a : nil
     }
 
     /// 只有 id 的地方（播放页）：已登记过就走 ddstream，否则原样
@@ -332,7 +351,6 @@ final class DYStreamStore: @unchecked Sendable {
         let total = e.total.map { "\($0 / 1024)KB" } ?? "?"
         return "key=\(e.key == e.id ? "hd" : "saver") total=\(total) moovEnd=\(e.mediaStart.map { "\($0 / 1024)KB" } ?? "?") have=[\(e.ranges.map(kb).joined(separator: ","))] inflight=[\(e.inflight.map(kb).joined(separator: ","))] horizon=\(horizon) starving=\(starving) pumping=\(e.pumping) windows=\(e.windows.count)"
     }
-
     func position(_ id: String) -> Double? { lock.lock(); defer { lock.unlock() }; return playhead[id] }
 
     func noteFetched(_ n: Int64) { lock.lock(); sessionBytes += n; lock.unlock() }
@@ -449,7 +467,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
     static let shared = DYStreamLoader()
     static let queue = DispatchQueue(label: "douduo.stream.loader")
 
-    private let session: URLSession = {
+    private static func makeSession() -> URLSession {
         let c = URLSessionConfiguration.default
         c.httpMaximumConnectionsPerHost = 6
         c.timeoutIntervalForRequest = 20
@@ -560,7 +578,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 }
                 do { try await self.download(e, fetch, sink: nil) } catch {
                     e.lock.lock(); e.inflight.removeAll { $0 == fetch }; e.lock.unlock()
-                    try? await Task.sleep(for: .seconds(1))
+                    if !DYChunkStream.isRevive(error) { try? await Task.sleep(for: .seconds(1)) }
                     continue
                 }
                 e.lock.lock(); e.inflight.removeAll { $0 == fetch }; e.lock.unlock()
@@ -622,6 +640,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
 
     func resourceLoader(_ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource req: AVAssetResourceLoadingRequest) -> Bool {
         guard let url = req.request.url, let streamKey = DYStream.id(of: url), let e = DYStreamStore.shared.entry(streamKey) else { return false }
+        if DYStream.isPeek(url) { servePeek(req, entry: e); return true }
         let key = ObjectIdentifier(req)
         let t = Task { [weak self] in
             await self?.serve(req, entry: e)
@@ -637,6 +656,43 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
     }
 
     // MARK: 供数据
+
+    /// 预览小图：只给本地已有的连续数据；缺了马上报错（小图不出就不出，不能去抢播放的带宽）
+    private func servePeek(_ req: AVAssetResourceLoadingRequest, entry e: DYStreamEntry) {
+        e.lock.lock(); let total = e.total; e.lock.unlock()
+        guard let total else { DDSeekProbe.peek(miss: true); req.finishLoading(with: URLError(.resourceUnavailable)); return }
+        if let info = req.contentInformationRequest {
+            info.contentType = "public.mpeg-4"
+            info.contentLength = total
+            info.isByteRangeAccessSupported = true
+        }
+        guard let dr = req.dataRequest else { req.finishLoading(); return }
+        let want: Int64 = dr.requestsAllDataToEndOfResource ? total - dr.requestedOffset : Int64(dr.requestedLength)
+        let end = min(total, dr.requestedOffset + want)
+        var cursor = max(dr.requestedOffset, dr.currentOffset)
+        let whole = DYVideoCache.localURL(e.id).flatMap { try? FileHandle(forReadingFrom: $0) }
+        defer { try? whole?.close() }
+        while cursor < end {
+            if req.isCancelled { return }
+            var d: Data?
+            if let whole {
+                try? whole.seek(toOffset: UInt64(cursor))
+                d = try? whole.read(upToCount: Int(min(end - cursor, 2 * 1024 * 1024)))
+            } else {
+                e.lock.lock()
+                let local = DYStreamPlan.contiguous(from: cursor, in: e.ranges)
+                if local > 0 { d = e.read(cursor, Int(min(local, end - cursor, 2 * 1024 * 1024))) }
+                e.lock.unlock()
+            }
+            guard let d, !d.isEmpty else {
+                DDSeekProbe.peek(miss: true)
+                req.finishLoading(with: URLError(.resourceUnavailable)); return
+            }
+            dr.respond(with: d); cursor += Int64(d.count)
+        }
+        DDSeekProbe.peek(miss: false)
+        req.finishLoading()
+    }
 
     private func serve(_ req: AVAssetResourceLoadingRequest, entry e: DYStreamEntry) async {
         do {
@@ -672,6 +728,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
             if let h = DYStreamStore.shared.horizon(e), let shape, cursor > h + DYStreamPlan.jumpSlack,
                DYStreamStore.shared.isCurrent(e.id) || cursor > shape.total * 9 / 10 {
                 e.lock.lock(); e.windows = Array((e.windows + [DYStreamPlan.jumpWindow(from: cursor, shape: shape)]).suffix(4)); e.lock.unlock()
+                DDSeekProbe.jump(e.id, at: cursor, shape: shape)
             }
             // 整条已经在正式缓存里（Wi-Fi 下整条预下好了）：直接从那个文件给，不再联网
             if let whole = DYVideoCache.localURL(e.id), let h = try? FileHandle(forReadingFrom: whole) {
@@ -898,6 +955,9 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
             } catch {
                 e.lock.lock(); e.saveMeta(); e.lock.unlock()
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                // 回前台作废的旧连接：不换地址、不清跳转结果，直接抛给调用方从「已写到哪」重算再拉
+                // （serve 已经按块喂过播放器，这里原地重下同一段会把重复字节喂进去）
+                if DYChunkStream.isRevive(error) { throw error }
                 if target == e.resolved { e.lock.lock(); e.resolved = nil; e.lock.unlock() }
                 lastError = error
             }
@@ -1004,6 +1064,8 @@ final class DYChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sendable
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let k = respCont; respCont = nil
+        var error = error
+        if revived { error = URLError(.networkConnectionLost, userInfo: ["dd.revive": true]) }
         if let error { failed = error }
         lock.unlock()
         if let error {

@@ -24,7 +24,8 @@ struct DYHashtagFilter {
     /// 以前只比完整标签，#美食 屏蔽不掉 #美食推荐。忽略大小写和全角/半角。存储沿用原来的键，旧的屏蔽标签自动当关键词用。
     func blocks(description: String, knownNames: [String] = []) -> Bool {
         guard !keys.isEmpty else { return false }
-        return DYHashtag.names(in: description, knownNames: knownNames).contains(where: contains)
+        let haystack = DYHashtag.key(([description] + knownNames).joined(separator: "\n"))
+        return keys.contains { haystack.contains($0) }
     }
 
     enum AddResult { case added, duplicate, invalid }

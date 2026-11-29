@@ -355,3 +355,9 @@ struct DYFeedLiveVideo: View {
         .onChange(of: controller.videoSize.width > 0) { _, has in if has { onFirstFrame() } }
     }
 }
+
+
+/// 竖滑抬手、确定要翻到别的条时发（比新条「停住」早约 0.2–0.3 秒）。userInfo: from / to（条目 id）
+enum DYFeedLeaving {
+    static let name = Notification.Name("DYFeedLeaving")
+}

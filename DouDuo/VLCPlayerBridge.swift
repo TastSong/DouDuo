@@ -140,9 +140,11 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         guard release.player != nil else { return }
         release.detach()
         let done = VLCReleaseFlag()
+        VLCPlayerCensus.releaseStarted()
         DispatchQueue.global(qos: .utility).async {
             release.player = nil   // 析构（含可能卡住的线程 join）在这里发生，卡住也只占一个后台线程
             done.set()
+            VLCPlayerCensus.releaseFinished()
         }
         // 释放超过 3 秒还没完成 = 以前这里就是整个 App 卡死被杀；记一笔，证明现在只卡了后台线程
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
@@ -240,8 +242,10 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         #if DEBUG
         ddWrite("DDLIVE_TRACE PLAYER-RETIRED")
         #endif
+        VLCPlayerCensus.releaseStarted()
         DispatchQueue.global(qos: .userInitiated).async {
             release.player = nil
+            VLCPlayerCensus.releaseFinished()
         }
         Task { @MainActor in
             self.completeHandoff(id: id, player: player)
@@ -268,6 +272,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     }
 
     private static func makePlayer() -> VLCMediaPlayer {
+        VLCPlayerCensus.created()
         // 开 VideoToolbox 硬件解码 + 网络缓存调优，避免 h264/hevc 软解卡顿（一卡一卡）
         let options: [String] = [
             "--codec=videotoolbox,avcodec",   // 优先 VideoToolbox 硬解，失败再回退软解

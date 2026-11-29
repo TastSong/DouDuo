@@ -260,10 +260,7 @@ struct DYSettingsButton: View {
     @Environment(\.dyOpenSettings) private var open
     var body: some View {
         if let open {
-            Button("设置", systemImage: "gearshape") {
-                // Menu 收起动画期间直接弹 sheet 会被系统吞掉，首次点击表现为没反应。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { open() }
-            }
+            Button("设置", systemImage: "gearshape") { open() }
                 .accessibilityIdentifier("douyin.settings")
         }
     }

@@ -5,9 +5,6 @@ import Foundation
 /// 播放容器始终铺满屏幕；关掉铺满后，内容缩小，四周露出已有的环境光。
 enum DYVideoFit {
     static let preferenceKey = "douyin_autofit_v1"
-    /// Duo 首页的全屏覆盖开关。默认开启，关闭后允许按完整画面显示。
-    static let forceFillKey = "douyin_duo_force_fill_v1"
-    static let defaultForceFill = true
     static let title = "铺满宽度"
     static let moreIdentifier = "douyin.quick.fit"
     /// 与原来的 @AppStorage 默认值一致。本热修不改默认缩放策略。
@@ -77,16 +74,6 @@ enum DYVideoFit {
         (fillWidth && sameOrientation(videoAspect: videoAspect, screenAspect: screenAspect)) ? .aspectFill : .aspectFit
     }
 
-    /// Duo 推荐流的横竖偏好。外屏始终偏竖屏；内屏按当前窗口方向匹配。
-    /// 返回 nil 表示不干预普通 iPhone / iPad 的服务端顺序。
-    static func feedPrefersLandscape(window: CGSize, halfFolded: Bool,
-                                     isDuoHardware: Bool, isOuterScreen: Bool) -> Bool? {
-        guard isDuoHardware else { return nil }
-        if isOuterScreen { return false }
-        let landscapeWindow = window.width > window.height
-        return halfFolded ? !landscapeWindow : landscapeWindow
-    }
-
     /// 全屏容器不变。Fit 时返回居中内容尺寸，短边留给环境光。
     static func contentSize(container: CGSize, videoAspect: Double, fillWidth: Bool) -> CGSize {
         guard container.width > 1, container.height > 1 else { return container }
@@ -115,7 +102,6 @@ enum DYVideoFit {
         guard presentation(fillWidth: fillWidth, videoAspect: videoAspect, screenAspect: screenAspect) == .aspectFill else { return 1 }
         return CGFloat(max(screenAspect / videoAspect, videoAspect / screenAspect))
     }
-}
 
     /// 推荐流按横屏还是竖屏选片：半折叠时横竖反过来。
     /// 竖拿半折（视频在上半块，是横的）→ 横屏；横拿半折（视频在左半块，是竖的）→ 竖屏；没半折看窗口宽高。

@@ -137,7 +137,7 @@ extension DYRecommendFeedHost {
         #endif
         guard initialized, !refreshing, !feed.offlinePlayback, tab == .recommend,
               let first = feed.items.first else { return }
-        if currentID == nil || currentIndex == nil {
+        if currentID == nil {
             currentID = first.id   // 两个推荐页的 onChange(currentID) 会接着调 focusCurrent
             scrollID = first.id
         } else if let i = currentIndex {
@@ -276,7 +276,6 @@ extension DYRecommendFeedHost {
         if !feed.offlinePlayback { feed.offlineEpoch += 1 }
         feed.offlinePlayback = true
         feed.error = videos.isEmpty ? "没有可播放的离线视频" : nil
-        feed.clearLaunchCachePlaceholder()
         feed.pool = []
         feed.items = videos
         currentID = previous.flatMap { ids.contains($0) ? $0 : nil } ?? videos.first?.id
@@ -487,17 +486,20 @@ extension DYRecommendFeedHost {
         DYLiveModel.log("DDREFRESH ok n=\(feed.items.count) first=\(currentID ?? "-")")
     }
 
-    /// Duo 姿态变化：更新横竖偏好，只重排当前条之后的内容，不打断当前播放。
-    func updateFeedOrientation(_ preferredLandscape: Bool?) {
-        guard feed.preferredLandscape != preferredLandscape else { return }
-        feed.setPreferredLandscape(preferredLandscape)
-        DYLiveModel.log("DDFEEDPREF landscape=\(preferredLandscape.map { $0 ? "1" : "0" } ?? "none")")
-        guard !feed.offlinePlayback, !feed.items.isEmpty else { return }
-        feed.remix(after: currentIndex)
-        if currentID == nil {
-            currentID = feed.items.first?.id
-            scrollID = currentID
-        }
+    /// 当前条之后按新的方向/比例重排；不够就接着拉
+    func remixUpcoming() {
+        guard !feed.offlinePlayback, tab == .recommend || !feed.items.isEmpty else { return }
+        let keepAll: Bool
+        #if DEBUG
+        // 固定播放样本不会补拉推荐，布局切换时要保留后续测试视频。
+        keepAll = ProcessInfo.processInfo.environment["DOUDUO_PLAYBACK_FIXTURE"] == "1"
+        #else
+        keepAll = false
+        #endif
+        feed.remix(after: currentIndex, keepAll: keepAll)
+        DYLiveModel.log("DDMIX remix wide=\(feed.screenWide) upcoming=\(feed.items.count - (currentIndex ?? -1) - 1)")
+        if currentID == nil { currentID = feed.items.first?.id; scrollID = currentID }
+        lastFeedPull = .distantPast
         focusCurrent()
     }
 

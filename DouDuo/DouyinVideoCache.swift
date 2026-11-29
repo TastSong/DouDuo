@@ -150,9 +150,10 @@ actor DYVideoCache {
 
     func focus(current: DYAweme?, ahead: [DYAweme]) {
         guard !clearing, !manualBatch else { return }
-        // 边下边播开着且在用流量：不再整条预下载（省流量的关键）。开头几秒由预热播放器经 ddstream 取，
-        // 看完的条由边下边播自然拼成完整文件再收进来。Wi-Fi 下照旧整条预下后面几条（启动秒开池靠它）
-        if DYStream.enabled, DYNetPath.shared.cellular {
+        // 整条下几条看流量策略（DYNetPolicy）：用流量且省流量开 → 0（开头几秒由预热播放器经 ddstream 取，
+        // 看完的条由边下边播自然拼成完整文件再收进来）；Wi-Fi 省流量关 → 按预缓存数量整条下
+        let whole = DYNetPolicy.current.whole
+        if DYStream.enabled, DYNetPath.shared.cellular, whole == 0 {
             job?.cancel(); job = nil; jobID = nil
             prepare()
             return
@@ -170,17 +171,27 @@ actor DYVideoCache {
         }
         guard let target = current ?? ahead.first else { return }
         let rest = current == nil ? Array(ahead.dropFirst()) : ahead
-        let follow = Array(rest.prefix(Self.headPrefetch))
+        let follow = Array(rest.prefix(whole))
         let candidates = [target] + follow
         focusedItems = candidates
         if jobID == target.id { return }
         previous?.cancel()
         jobID = target.id
-        // 边下边播时当前这条由播放器自己边播边存，整条下载只管后面的，免得同一条下两遍
-        let plan = Self.streamingPlan(Self.plan(current: target, ahead: follow), items: candidates, streaming: DYStream.enabled)
+        // 边下边播时当前这条由播放器自己边播边存，整条下载只管后面的，免得同一条下两遍。
+        // 省流量（whole=0）时一条都不整条下；关掉省流量就按设置条数整条下（长视频也下，仍受 30 分钟 / 400MB 上限）
+        let plan = (whole == 0 ? [] : Self.plan(current: target, ahead: follow))
             .filter { !(DYStream.enabled && current != nil && $0 == target.id) }
+        // 边下边播时：先把后面两条的开头下好，再整条预下（整条下载会把下一条的开头挤掉，见 fillHead）
+        let heads = DYStream.enabled
+            ? Array(rest.prefix(2)).filter { $0.images.isEmpty && $0.play != nil && Self.localURL($0.id) == nil }
+            : []
         job = Task { [weak self] in
             await previous?.value
+            guard self != nil else { return }
+            for a in heads {
+                guard !Task.isCancelled else { return }
+                if let u = a.play.flatMap(URL.init(string:)) { await DYStreamLoader.shared.fillHead(a, remote: u) }
+            }
             guard let self else { return }
             for id in plan {
                 guard !Task.isCancelled else { return }

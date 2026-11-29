@@ -978,7 +978,7 @@ final class DYLiveModel: ObservableObject {
     @discardableResult
     private func activatePlaybackSession() -> Bool {
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try AVAudioSession.sharedInstance().setActive(true)
             return true
         } catch {
@@ -1828,6 +1828,16 @@ struct DYLiveFeed: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: $liveAuthor, onDismiss: { DDPlayback.shared.releaseCover() }) { author in
+            NavigationStack {
+                DYAuthorScreen(bridge: bridge, author: author, onWeb: { url in
+                    liveAuthor = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onWeb(url) }
+                })
+            }
+            // 主页里可能点开作品播放：先把直播停住，关掉主页再接上
+            .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
+        }
         .sheet(isPresented: $showFollowLive) {
             DYFollowLiveSheet(bridge: bridge) { room in
                 showFollowLive = false
@@ -2479,6 +2489,12 @@ private struct DYLiveRoomPage: View {
     @State private var followBusy = false
     @State private var followMsg: String?
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
+    private var ownerFollowed: Bool {
+        guard let author = room.ownerAuthor else { return false }
+        return author.secUid.flatMap { bridge.authorFollowStates[$0] }
+            ?? author.uid.flatMap { bridge.authorFollowStates[$0] }
+            ?? ((author.follow ?? 0) > 0)
+    }
 
     var body: some View {
         GeometryReader { geo in
